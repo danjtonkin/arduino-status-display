@@ -154,6 +154,47 @@ void showError(const char* message)
 // ============================================================
 // WiFi
 // ============================================================
+const char* wifiReason(uint8_t r)
+{
+    switch (r)
+    {
+        case 2:   return "auth expired";
+        case 15:  return "handshake timeout (usually wrong password)";
+        case 201: return "network not found";
+        case 202: return "authentication failed (wrong password?)";
+        case 203: return "association failed (router rejected it)";
+        case 204: return "handshake timeout (usually wrong password)";
+        default:  return "other";
+    }
+}
+
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
+{
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+    {
+        uint8_t r = info.wifi_sta_disconnected.reason;
+        Serial.printf("\nDisconnected, reason %u: %s\n", r, wifiReason(r));
+    }
+}
+
+void scanWiFi()
+{
+    Serial.printf("Looking for SSID '%s' (%d chars), password %d chars\n",
+                  WIFI_SSID, strlen(WIFI_SSID), strlen(WIFI_PASSWORD));
+    int n = WiFi.scanNetworks();
+    bool found = false;
+    for (int i = 0; i < n; i++)
+    {
+        bool mine = (WiFi.SSID(i) == WIFI_SSID);
+        found |= mine;
+        Serial.printf("  %-32s %4d dBm  ch %2d%s\n", WiFi.SSID(i).c_str(),
+                      WiFi.RSSI(i), WiFi.channel(i), mine ? "  <-- yours" : "");
+    }
+    if (!found)
+        Serial.println("Your network was NOT seen. Check the name (case-sensitive) and that it's 2.4 GHz.");
+    WiFi.scanDelete();
+}
+
 bool connectWiFi()
 {
     if (WiFi.status() == WL_CONNECTED)
@@ -162,8 +203,12 @@ bool connectWiFi()
     showConnecting();
 
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
+    static bool scanned = false;
+    if (!scanned) { scanWiFi(); scanned = true; }
+
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);   // Super Mini antenna fix
     Serial.print("Connecting to WiFi");
 
     unsigned long start = millis();
@@ -205,7 +250,7 @@ void checkGitHubStatus()
     HTTPClient http;
 
     Serial.println("Checking GitHub status via secure SSL...");
-
+    WiFi.onEvent(onWiFiEvent);
     http.begin(client, GITHUB_STATUS_URL);
     http.setTimeout(10000);
 

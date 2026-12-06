@@ -20,6 +20,7 @@ const char* WIFI_PASSWORD = SECRET_WIFI_PASSWORD;
 
 const unsigned long WIFI_RETRY_INTERVAL = 10000;    // pause between failed WiFi attempts
 const int REQUEST_TIMEOUT = 10000;                  // per connection / response, in ms
+const unsigned long BODY_TIMEOUT = 30000;           // for reading a whole response body
 
 const size_t MONITOR_COUNT = sizeof(MONITORS) / sizeof(MONITORS[0]);
 
@@ -98,24 +99,38 @@ LGFX display;
 // ============================================================
 // Lets a response be parsed as it arrives, without holding it all in memory, however the
 // server frames it: with a Content-Length, chunked, or simply ending when it disconnects.
-// Reads wait for data up to REQUEST_TIMEOUT and return -1 at the end of the body.
+// Reads wait for data up to REQUEST_TIMEOUT and return -1 at the end of the body. The
+// whole body must arrive within BODY_TIMEOUT, so a server that trickles data or never
+// stops can't hold up the other monitors for long.
+//
+// Asking for HTTP/1.0 (HTTPClient::useHTTP10) would avoid chunked responses, but some
+// status page hosts (status.hashicorp.com, for one) then deliver an empty body, so the
+// chunks are decoded here instead.
 class BodyStream : public Stream
 {
     WiFiClient& _client;
     bool _chunked;
+    bool _untilClose;   // no Content-Length and not chunked: the body ends at disconnect
     long _remaining;    // bytes left in the body, or in the current chunk
     bool _ended = false;
+    bool _complete = false;
+    bool _disconnected = false;
+    unsigned long _started = millis();
 
     int readRaw()
     {
         unsigned long start = millis();
-        while (millis() - start < (unsigned long)REQUEST_TIMEOUT)
+        while (millis() - start < (unsigned long)REQUEST_TIMEOUT &&
+               millis() - _started < BODY_TIMEOUT)
         {
             int c = _client.read();
             if (c >= 0)
                 return c;
             if (!_client.connected() && !_client.available())
+            {
+                _disconnected = true;
                 break;
+            }
             delay(1);
         }
         return -1;
@@ -144,12 +159,14 @@ class BodyStream : public Stream
 
         line[length] = '\0';
         _remaining = strtol(line, nullptr, 16);
+        if (_remaining == 0 && length > 0)
+            _complete = true;       // the zero-size chunk that ends the body
         return _remaining > 0;
     }
 
 public:
     BodyStream(WiFiClient& client, bool chunked, int contentLength)
-        : _client(client), _chunked(chunked),
+        : _client(client), _chunked(chunked), _untilClose(!chunked && contentLength < 0),
           _remaining(chunked ? 0 : (contentLength >= 0 ? contentLength : LONG_MAX))
     {
         setTimeout(0);  // read() does its own waiting, so Stream's retry loop isn't needed
@@ -160,19 +177,34 @@ public:
         if (_ended)
             return -1;
 
-        if (_remaining == 0 && !(_chunked && nextChunk()))
+        if (_remaining == 0)
         {
-            _ended = true;
-            return -1;
+            if (!_chunked)
+                _complete = true;   // all Content-Length bytes have been read
+            if (!_chunked || !nextChunk())
+            {
+                _ended = true;
+                return -1;
+            }
         }
 
         int c = readRaw();
         if (c < 0)
+        {
             _ended = true;
+            if (_untilClose && _disconnected)
+                _complete = true;   // for this framing, the disconnect is the end
+        }
         else
+        {
             _remaining--;
+        }
         return c;
     }
+
+    // True once the body has been read to its proper end. False if reading stopped
+    // early (a timeout or a dropped connection) or hasn't reached the end yet.
+    bool complete() const { return _complete; }
 
     int available() override { return _ended ? 0 : 1; }
     int peek() override { return -1; }
@@ -623,17 +655,31 @@ void readFeedStatus(Stream& body, MonitorStatus& result)
         return;
     }
 
-    // The newest incident's title, which may be wrapped in <![CDATA[ ... ]]>.
+    // The newest incident's title: everything up to </title>, which may be wrapped
+    // in <![CDATA[ ... ]]>.
     String title;
     if (body.find("<title>"))
     {
-        title = body.readStringUntil('<');
-        if (title.length() == 0)
+        const char* closing = "</title>";
+        for (int c = body.read(); c >= 0 && title.length() < 200; c = body.read())
         {
-            title = body.readStringUntil(']');
-            title = title.startsWith("![CDATA[") ? title.substring(8) : String();
+            title += (char)c;
+            if (title.endsWith(closing))
+            {
+                title = title.substring(0, title.length() - strlen(closing));
+                break;
+            }
         }
         title.trim();
+
+        if (title.startsWith("<![CDATA["))
+        {
+            title = title.substring(9);
+            int end = title.indexOf("]]>");
+            if (end >= 0)
+                title = title.substring(0, end);
+            title.trim();
+        }
     }
 
     Serial.printf("  Incident: %s\n", title.c_str());
@@ -666,6 +712,7 @@ void checkOverHttp(const Monitor& monitor, MonitorStatus& result)
     if (secure)
     {
         secureClient.setCACert(monitor.rootCa);
+        secureClient.setHandshakeTimeout(REQUEST_TIMEOUT / 1000);   // seconds
         begun = http.begin(secureClient, monitor.target);
     }
     else
@@ -716,6 +763,12 @@ void checkOverHttp(const Monitor& monitor, MonitorStatus& result)
                 readJsonStatus(*monitor.rule, monitor.component, body, result);
             else
                 readFeedStatus(body, result);
+
+            // "No incidents" is only true of a whole feed. If the body was cut short,
+            // the incidents may be in the part that never arrived. (JSON doesn't need
+            // this: a cut-off document fails to parse.)
+            if (!isJson && result.state == STATE_HEALTHY && !body.complete())
+                setResult(result, STATE_UNKNOWN, "Incomplete response");
         }
     }
     else
@@ -760,6 +813,14 @@ void checkMonitor(size_t index)
         checkTcp(monitor, result);
     else
         checkOverHttp(monitor, result);
+
+    // If the device's own WiFi dropped during the check, the result says nothing about
+    // the service. Keep the previous one; the monitor stays due and is retried on reconnect.
+    if (WiFi.status() != WL_CONNECTED)
+    {
+        Serial.printf("  %s: WiFi dropped during the check, result discarded\n", monitor.name);
+        return;
+    }
 
     result.lastCheck = millis();
     Serial.printf("  %s: %s - %s\n", monitor.name, stateLabel(result.state), result.description);

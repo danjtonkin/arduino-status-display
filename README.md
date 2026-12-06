@@ -76,6 +76,13 @@ The backlight (BL) is wired straight to 3V3, so it's always on at full brightnes
 
 `secrets.h` is in `.gitignore`. Never commit it.
 
+### Upgrading from the GitHub-only version
+
+Your existing `secrets.h` isn't touched by a pull, and it only has `GITHUB_ROOT_CA`. The default service list now needs three more constants, so the sketch won't compile until you do one of these:
+
+- Copy the `CLOUDFLARE_ROOT_CA`, `HASHICORP_ROOT_CA` and `AZURE_ROOT_CA` definitions from `secrets.h.example` into your `secrets.h` and paste in the certificates (the table below says which).
+- Or delete the Cloudflare, Terraform Cloud and Azure lines from `MONITORS` in `config.h` to keep monitoring GitHub only.
+
 ### Getting the root CA certificate
 
 Every `https://` service needs the **root** certificate of the chain that serves it. `secrets.h` has a constant for each of the default services. At the time of writing they use these roots:

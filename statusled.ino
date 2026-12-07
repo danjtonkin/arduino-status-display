@@ -328,33 +328,109 @@ void animateRing()
 // ============================================================
 // Change ripple: played when a service's screen comes up with a different status from
 // the one it showed last time. The new color spreads out from the center like a drop
-// landing in water, with a bright leading edge and fainter waves behind it. The text
+// landing in water: three soft-edged waves, each fainter than the one before. The text
 // is drawn once the waves have passed.
+//
+// The screen is treated as rings one pixel wide around the center. Every frame works out
+// the color of each ring and repaints only the rings whose color changed, a row of pixels
+// at a time. (The library's fillArc tests every pixel with floating-point math, which is
+// far too slow on an ESP32-C3 to animate with.)
 // ============================================================
 const int RIPPLE_WAVES = 3;
-const unsigned long RIPPLE_TRAVEL = 600;    // ms for one wave to go from center to rim
-const unsigned long RIPPLE_GAP = 170;       // ms between one wave starting and the next
-const int RIPPLE_WIDTH = 10;                // pixels
-const int RIPPLE_REACH = 120 + RIPPLE_WIDTH;                // a wave ends just off the rim
-const uint8_t RIPPLE_TINT[RIPPLE_WAVES] = { 65, 40, 22 };   // percent white, first wave first
+const unsigned long RIPPLE_TRAVEL = 900;    // ms for one wave to go from center to rim
+const unsigned long RIPPLE_GAP = 200;       // ms between one wave starting and the next
+const int RIPPLE_RISE = 3;                  // pixels from a wave's front up to its crest
+const int RIPPLE_FALL = 16;                 // pixels from the crest back down to nothing
+const uint8_t RIPPLE_PEAK[RIPPLE_WAVES] = { 70, 45, 28 };   // percent white at the crest
+const int RIPPLE_FADE = 35;                 // percent of its height a wave loses on the way
 
-void fillBand(int inner, int outer, uint16_t color)
+const int RIPPLE_RINGS = 120;               // ring 120 is the edge of the panel
+const int RIPPLE_REACH = RIPPLE_RINGS + RIPPLE_RISE + RIPPLE_FALL;  // a front ends off the rim
+
+// rippleEdge[r][y]: on a row y pixels above or below the center, ring r and the rings
+// inside it cover this many pixels from the center outwards (the center one included).
+uint8_t rippleEdge[RIPPLE_RINGS + 1][RIPPLE_RINGS + 1];
+
+void buildRippleEdges()
 {
-    if (outer <= 0 || inner >= outer)
+    static bool built = false;
+    if (built)
         return;
-    if (inner <= 0)
-        display.fillCircle(120, 120, outer, color);
-    else
-        display.fillArc(120, 120, inner, outer, 0, 360, color);
+    built = true;
+
+    for (int r = 0; r <= RIPPLE_RINGS; r++)
+    {
+        int x = r + 1;
+        for (int y = 0; y <= RIPPLE_RINGS; y++)
+        {
+            while (x > 0 && (x - 1) * (x - 1) + y * y >= r * (r + 1))
+                x--;
+            rippleEdge[r][y] = x;
+        }
+    }
 }
 
-// Takes about a second and returns with the screen filled in `color`. Each frame paints
-// only the band a wave has moved across, so nothing flickers.
+// Paints rings `first` to `last` (first >= 1), ring r in colors[r].
+void paintRings(int first, int last, const int32_t* colors)
+{
+    static uint16_t line[2 * RIPPLE_RINGS + 1];     // one row of pixels; the center is in the middle
+
+    for (int y = -last; y <= last; y++)
+    {
+        int row = 120 + y;
+        const int ay = abs(y);
+        int outer = rippleEdge[last][ay];
+        int inner = rippleEdge[first - 1][ay];
+        if (row < 0 || row > 239 || outer == inner)
+            continue;
+
+        int x = inner;
+        for (int r = first; r <= last; r++)
+            for (int edge = rippleEdge[r][ay]; x < edge; x++)
+                line[RIPPLE_RINGS + x] = line[RIPPLE_RINGS - x] = colors[r];
+
+        if (inner == 0)
+        {
+            // The rings cross this row in one piece.
+            int left = 120 - (outer - 1);
+            int width = min(2 * outer - 1, 240 - left);
+            display.pushImage(left, row, width, 1, &line[RIPPLE_RINGS - (outer - 1)]);
+        }
+        else
+        {
+            // One piece on each side of the rings inside `first`.
+            int width = outer - inner;
+            display.pushImage(120 - (outer - 1), row, width, 1, &line[RIPPLE_RINGS - (outer - 1)]);
+            display.pushImage(120 + inner, row, min(width, 120 - inner), 1, &line[RIPPLE_RINGS + inner]);
+        }
+    }
+}
+
+// How much of its crest height a wave has at `behind` pixels behind its front:
+// 0 to 1, a quick rise and then a longer, curved fall.
+float rippleHeight(float behind)
+{
+    if (behind <= 0 || behind >= RIPPLE_RISE + RIPPLE_FALL)
+        return 0;
+    if (behind < RIPPLE_RISE)
+        return behind / RIPPLE_RISE;
+
+    float left = 1.0f - (behind - RIPPLE_RISE) / RIPPLE_FALL;
+    return left * left;
+}
+
+// Takes a little over a second and returns with the screen filled in `color`.
 void playRipple(uint32_t color)
 {
     const unsigned long total = RIPPLE_TRAVEL + RIPPLE_GAP * (RIPPLE_WAVES - 1);
-    uint16_t base = tint(color, 0);
-    int front[RIPPLE_WAVES] = {};   // outer radius of each wave
+    int32_t shown[RIPPLE_RINGS + 1];    // color each ring has now; -1 while it still shows the old screen
+    int32_t wanted[RIPPLE_RINGS + 1];
+
+    buildRippleEdges();
+    for (int r = 0; r <= RIPPLE_RINGS; r++)
+        shown[r] = -1;
+
+    display.setSwapBytes(true);     // the row buffer holds colors as tint() returns them
     unsigned long start = millis();
 
     for (bool done = false; !done; )
@@ -362,27 +438,51 @@ void playRipple(uint32_t color)
         unsigned long now = millis() - start;
         done = (now >= total);
 
-        display.startWrite();
+        // Where each wave's front is, and how high its crest is by now.
+        float front[RIPPLE_WAVES];
+        float peak[RIPPLE_WAVES];
         for (int k = 0; k < RIPPLE_WAVES; k++)
         {
-            if (now <= k * RIPPLE_GAP)
-                continue;
+            float progress = 0;
+            if (now > k * RIPPLE_GAP)
+                progress = min(1.0f, (float)(now - k * RIPPLE_GAP) / RIPPLE_TRAVEL);
 
             // Fast at the center, slowing towards the rim.
-            float progress = (float)(now - k * RIPPLE_GAP) / RIPPLE_TRAVEL;
-            float left = (progress < 1.0f) ? 1.0f - progress : 0.0f;
-            int target = (int)(RIPPLE_REACH * (1.0f - left * left) + 0.5f);
-            if (target == front[k])
+            front[k] = RIPPLE_REACH * (1.0f - (1.0f - progress) * (1.0f - progress));
+            peak[k] = RIPPLE_PEAK[k] * (1.0f - progress * RIPPLE_FADE / 100);
+        }
+
+        for (int r = 1; r <= RIPPLE_RINGS; r++)
+        {
+            wanted[r] = shown[r];
+            if (r > front[0])
+                continue;           // the first wave hasn't got here yet
+
+            float white = 0;
+            for (int k = 0; k < RIPPLE_WAVES; k++)
+                white += peak[k] * rippleHeight(front[k] - r);
+            wanted[r] = tint(color, (uint8_t)min(white, 90.0f));
+        }
+
+        // Repaint each run of neighboring rings whose color changed.
+        display.startWrite();
+        for (int r = 1; r <= RIPPLE_RINGS; r++)
+        {
+            if (wanted[r] == shown[r])
                 continue;
 
-            fillBand(front[k] - RIPPLE_WIDTH, target - RIPPLE_WIDTH, base);
-            fillBand(target - RIPPLE_WIDTH, target, tint(color, RIPPLE_TINT[k]));
-            front[k] = target;
+            int first = r;
+            while (r < RIPPLE_RINGS && wanted[r + 1] != shown[r + 1])
+                r++;
+            paintRings(first, r, wanted);
         }
         display.endWrite();
 
-        delay(10);
+        memcpy(shown, wanted, sizeof(shown));
+        delay(1);   // lets the network task run
     }
+
+    display.setSwapBytes(false);
 }
 
 // ============================================================

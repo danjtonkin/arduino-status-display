@@ -326,12 +326,77 @@ void animateRing()
 }
 
 // ============================================================
+// Change ripple: played when a service's screen comes up with a different status from
+// the one it showed last time. The new color spreads out from the center like a drop
+// landing in water, with a bright leading edge and fainter waves behind it. The text
+// is drawn once the waves have passed.
+// ============================================================
+const int RIPPLE_WAVES = 3;
+const unsigned long RIPPLE_TRAVEL = 600;    // ms for one wave to go from center to rim
+const unsigned long RIPPLE_GAP = 170;       // ms between one wave starting and the next
+const int RIPPLE_WIDTH = 10;                // pixels
+const int RIPPLE_REACH = 120 + RIPPLE_WIDTH;                // a wave ends just off the rim
+const uint8_t RIPPLE_TINT[RIPPLE_WAVES] = { 65, 40, 22 };   // percent white, first wave first
+
+void fillBand(int inner, int outer, uint16_t color)
+{
+    if (outer <= 0 || inner >= outer)
+        return;
+    if (inner <= 0)
+        display.fillCircle(120, 120, outer, color);
+    else
+        display.fillArc(120, 120, inner, outer, 0, 360, color);
+}
+
+// Takes about a second and returns with the screen filled in `color`. Each frame paints
+// only the band a wave has moved across, so nothing flickers.
+void playRipple(uint32_t color)
+{
+    const unsigned long total = RIPPLE_TRAVEL + RIPPLE_GAP * (RIPPLE_WAVES - 1);
+    uint16_t base = tint(color, 0);
+    int front[RIPPLE_WAVES] = {};   // outer radius of each wave
+    unsigned long start = millis();
+
+    for (bool done = false; !done; )
+    {
+        unsigned long now = millis() - start;
+        done = (now >= total);
+
+        display.startWrite();
+        for (int k = 0; k < RIPPLE_WAVES; k++)
+        {
+            if (now <= k * RIPPLE_GAP)
+                continue;
+
+            // Fast at the center, slowing towards the rim.
+            float progress = (float)(now - k * RIPPLE_GAP) / RIPPLE_TRAVEL;
+            float left = (progress < 1.0f) ? 1.0f - progress : 0.0f;
+            int target = (int)(RIPPLE_REACH * (1.0f - left * left) + 0.5f);
+            if (target == front[k])
+                continue;
+
+            fillBand(front[k] - RIPPLE_WIDTH, target - RIPPLE_WIDTH, base);
+            fillBand(target - RIPPLE_WIDTH, target, tint(color, RIPPLE_TINT[k]));
+            front[k] = target;
+        }
+        display.endWrite();
+
+        delay(10);
+    }
+}
+
+// ============================================================
 // Screens
 // ============================================================
-void clearScreen(uint32_t color)
+// With `ripple`, the new background spreads over the old screen instead of replacing it.
+void clearScreen(uint32_t color, bool ripple)
 {
     screenColor = color;
-    display.fillScreen(tint(color, 0));
+
+    if (ripple)
+        playRipple(color);
+    else
+        display.fillScreen(tint(color, 0));
 
     if (ACTIVITY_RING)
     {
@@ -363,12 +428,12 @@ void drawDots(const MonitorStatus* view, size_t current)
     }
 }
 
-void drawMonitor(const MonitorStatus* view, size_t current)
+void drawMonitor(const MonitorStatus* view, size_t current, bool ripple)
 {
     const MonitorStatus& status = view[current];
     const char* name = MONITORS[current].name;
 
-    clearScreen(stateColor(status.state));
+    clearScreen(stateColor(status.state), ripple);
 
     display.setTextSize(strlen(name) <= 16 ? 2 : 1);
     display.drawString(name, 120, 66);
@@ -384,7 +449,7 @@ void drawMonitor(const MonitorStatus* view, size_t current)
 
 void showConnecting()
 {
-    clearScreen(COLOR_BLACK);
+    clearScreen(COLOR_BLACK, false);
 
     display.setTextSize(2);
     display.drawString("CONNECTING", 120, 110);
@@ -395,7 +460,7 @@ void showConnecting()
 
 void showError(const char* message)
 {
-    clearScreen(COLOR_WARNING);
+    clearScreen(COLOR_WARNING, false);
 
     display.setTextSize(3);
     display.drawString("WARNING", 120, 105);
@@ -915,6 +980,10 @@ void loop()
     static uint32_t shownVersion = 0;
     static size_t current = 0;
 
+    // The status each service had when its screen was last drawn. A service that hasn't
+    // been checked yet counts as CHECKING, so its first result is a change too.
+    static ServiceState lastShown[MONITOR_COUNT];   // zero-initialized: STATE_PENDING
+
     NetState net = netState;
     bool redraw = false;
 
@@ -952,7 +1021,22 @@ void loop()
         }
 
         if (redraw)
-            drawMonitor(view, current);
+        {
+            ServiceState state = view[current].state;
+            bool changed = (state != lastShown[current]);
+
+            if (changed)
+                Serial.printf("%s changed: %s -> %s\n", MONITORS[current].name,
+                              stateLabel(lastShown[current]), stateLabel(state));
+            lastShown[current] = state;
+
+            drawMonitor(view, current, changed && CHANGE_RIPPLE);
+
+            // The ripple used up some of this screen's time. Start its lap again so the
+            // new status stays up for the full interval.
+            if (changed && CHANGE_RIPPLE)
+                lapStart = millis();
+        }
     }
     else if (redraw)
     {

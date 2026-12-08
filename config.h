@@ -18,6 +18,11 @@ const unsigned long ROTATE_INTERVAL = 10000;    // 10 seconds
 // still running. Set to false to turn it off.
 const bool ACTIVITY_RING = true;
 
+// The change ripple: when a service's status is different from the one its screen showed
+// last time (including its first result after boot), the new color ripples out from the
+// center of the screen to catch the eye. Set to false to turn it off.
+const bool CHANGE_RIPPLE = true;
+
 // The services to monitor, in display order. At least one is required.
 // Every https:// target needs the root CA of its certificate chain (see the README).
 const Monitor MONITORS[] = {

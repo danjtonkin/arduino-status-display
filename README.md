@@ -18,6 +18,8 @@ Two things are always on screen besides the status:
 - **Activity ring.** A light "comet" circles the rim of the display, one lap for each service's time on screen. It starts at 12 o'clock when a service appears, and the display moves to the next service as it gets back there. It also shows that the device is still running: if it stops, the device has hung.
 - **Status dots** (two or more services). A row of dots along the bottom, one per service in list order, each filled with that service's latest status color. The larger dot is the service on screen. A red dot tells you something else is down before the display gets to it.
 
+When a service's status has changed since its screen was last shown, the screen arrives with a **ripple**: the new color spreads out from the center like a drop landing in water, followed by two fainter waves, and then the text appears. It takes about a second, and that service then gets its full time on screen. A service's first result after boot counts as a change, so every service ripples once at startup. If the change happens to the service that's on screen, the ripple plays straight away.
+
 Requests to `https://` URLs check the server's certificate against a pinned root CA. The connection is never left unverified (no `setInsecure()`).
 
 ## Hardware
@@ -223,4 +225,5 @@ At boot the sketch scans for WiFi and logs the results to the Serial Monitor at 
 | Time between checks of each service | `CHECK_INTERVAL` in `config.h` | 60 s |
 | Time each service stays on screen | `ROTATE_INTERVAL` in `config.h` | 10 s |
 | Activity ring | `ACTIVITY_RING` in `config.h` | on; laps once per `ROTATE_INTERVAL` |
+| Ripple when a status changes | `CHANGE_RIPPLE` in `config.h` | on |
 | Colors | `COLOR_*` constants in `statusled.ino` | green / amber / red / blue |
